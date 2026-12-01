@@ -1541,14 +1541,10 @@ async function sendMessage() {
             ? "/web-search"
             : "/chat";
 
-        const requestBody = isWebSearch
-            ? {
-                message: message
-            }
-            : {
-                message: message,
-                conversation_id: conversationId
-            };
+        const requestBody = {
+    message: message,
+    conversation_id: conversationId
+};
 
         const data = await apiRequest(endpoint, {
             method: "POST",
@@ -1563,18 +1559,15 @@ async function sendMessage() {
             data.sources || []
         );
 
-        // Update conversation only for normal chat
-        if (!isWebSearch) {
+        // Update conversation for both normal chat and web search
+conversationId = data.conversation_id;
 
-            conversationId = data.conversation_id;
+sessionStorage.setItem(
+    "conversation_id",
+    conversationId
+);
 
-            sessionStorage.setItem(
-                "conversation_id",
-                conversationId
-            );
-
-            await loadConversations();
-        }
+await loadConversations();
 
     } catch (error) {
 

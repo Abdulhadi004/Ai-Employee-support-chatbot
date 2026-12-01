@@ -258,6 +258,7 @@ class ChatRequest(BaseModel):
     conversation_id: str | None = None
 class WebSearchRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=500)
+    conversation_id: str | None = None
 class MemoryUpdateRequest(BaseModel):
     value: str = Field(min_length=1, max_length=200)
 
@@ -2050,12 +2051,12 @@ async def voice_chat(
 # WEB SEARCH ENDPOINT
 # ========================================
 
+
 @api.post("/web-search")
 def web_search(
     request: WebSearchRequest,
     current_user: dict = Depends(get_current_user)
 ):
-
     user_message = request.message.strip()
 
     if not user_message:
@@ -2064,11 +2065,41 @@ def web_search(
             detail="Search question cannot be empty."
         )
 
-    try:
+    user_id = current_user["id"]
+    conversation_id = request.conversation_id or str(uuid4())
 
+    if len(conversation_id) > 100:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid conversation ID."
+        )
+
+    # Verify or create the conversation
+    conversation = get_user_conversation(user_id, conversation_id)
+
+    if not conversation:
+        try:
+            create_conversation(
+                user_id=user_id,
+                conversation_id=conversation_id,
+                title=user_message
+            )
+        except sqlite3.IntegrityError:
+            raise HTTPException(
+                status_code=409,
+                detail="This conversation ID is already in use."
+            )
+
+    # Save the user's search question
+    save_message(
+        conversation_id=conversation_id,
+        role="user",
+        content=user_message
+    )
+
+    try:
         print(f"Web search requested by: {current_user['email']}")
 
-        # Search the internet using Tavily
         search_results = tavily_client.search(
             query=user_message,
             search_depth="advanced",
@@ -2079,36 +2110,32 @@ def web_search(
         results = search_results.get("results", [])
 
         if not results:
-            return {
-                "response": "I couldn't find relevant information on the web.",
-                "sources": []
-            }
+            ai_response = "I couldn't find relevant information on the web."
+            sources = []
 
-        # Prepare web content for Groq
-        web_context = ""
-        sources = []
+        else:
+            web_context = ""
+            sources = []
 
-        for index, item in enumerate(results, start=1):
+            for index, item in enumerate(results, start=1):
+                title = item.get("title", "Untitled")
+                content = item.get("content", "")
+                url = item.get("url", "")
 
-            title = item.get("title", "Untitled")
-            content = item.get("content", "")
-            url = item.get("url", "")
-
-            web_context += f"""
+                web_context += f"""
 Source {index}
 Title: {title}
 URL: {url}
 Content: {content[:2000]}
 """
 
-            if url:
-                sources.append({
-                    "title": title,
-                    "url": url
-                })
+                if url:
+                    sources.append({
+                        "title": title,
+                        "url": url
+                    })
 
-        # Generate answer using existing Groq model
-        prompt = f"""
+            prompt = f"""
 You are a helpful AI web research assistant.
 
 Answer the user's question using the web search results below.
@@ -2130,24 +2157,31 @@ Instructions:
 8. Include source references where relevant.
 """
 
-        result = llm.invoke(prompt)
+            result = llm.invoke(prompt)
+            ai_response = result.content
 
-        ai_response = result.content
+        # Save the assistant's answer
+        save_message(
+            conversation_id=conversation_id,
+            role="assistant",
+            content=ai_response,
+            category="General"
+        )
 
-        # Return answer and source links
         return {
+            "conversation_id": conversation_id,
             "response": ai_response,
             "sources": sources
         }
 
     except Exception as e:
-
         print(f"Web Search Error: {e}")
 
         raise HTTPException(
             status_code=500,
             detail="Unable to perform web search. Please try again."
         )
+
 
 # ========================================
 # GET ALL USER CONVERSATIONS
