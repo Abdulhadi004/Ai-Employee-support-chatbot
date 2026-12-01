@@ -2019,7 +2019,7 @@ async def voice_chat(
             conversation_id=conversation_id
         )
 
-        result = chat(
+        result = await chat(
             request=chat_request,
             current_user=current_user
         )
