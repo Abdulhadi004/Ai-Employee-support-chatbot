@@ -3,14 +3,16 @@ import os
 import json
 from pathlib import Path
 from typing import Literal
-
+from datetime import date
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field
 from langchain_groq import ChatGroq
 
 from rag import retrieve_context
 from user_memory import save_user_memory, get_user_memories
-
+from mcp_client import get_employee_profile_from_mcp
+from mcp_client import get_my_leave_requests_from_mcp
+from chat_db import save_pending_leave_confirmation
 
 # --------------------------------------------------
 # LOAD ENVIRONMENT VARIABLES
@@ -198,25 +200,21 @@ def retrieve_user_memories(user_id):
 # NODE 1: CLASSIFY CUSTOMER MESSAGE
 # --------------------------------------------------
 
+
 def classify_message(state):
 
     print("\nClassifying customer message...")
 
     message = state["message"]
-
     user_id = state.get("user_id")
 
     # Extract and save newly shared personal facts
     if user_id is not None:
-
         print("\nChecking for new user memories...")
 
-        extract_user_memories(
-            user_id,
-            message
-        )
+        extract_user_memories(user_id, message)
 
-    # Retrieve all previously saved memories
+    # Retrieve previously saved memories
     user_memories = retrieve_user_memories(user_id)
 
     if user_memories:
@@ -224,75 +222,311 @@ def classify_message(state):
     else:
         print("No saved user memories found.")
 
-    # Get previous conversation, excluding current message
+    # Previous conversation, excluding current message
     history = state.get("chat_history", [])[:-1]
 
     previous_conversation = ""
 
     for item in history[-6:]:
-
         previous_conversation += (
             f"{item['role']}: {item['content']}\n"
         )
 
+    
     prompt = f"""
-    You are a customer support message classifier.
+    You are an employee support intent classifier.
 
-    Classify the current customer message into exactly
-    ONE of these four categories:
+    Classify the message into one category and one intent.
 
-    Payment:
-    Payments, refunds, transactions, billing,
-    or payment failures.
+    CATEGORIES:
+    Payment: Payments, refunds, billing and transactions.
+    Account: Employee profiles, login, registration,
+    employee code, department and job title.
+    Leave: Leave requests, applications, balances,
+    approval and leave policies.
+    General: All other questions.
 
-    Account:
-    Login, registration, passwords, profiles,
-    or account access.
+    INTENTS:
 
-    Leave:
-    Annual leave, sick leave, casual leave,
-    leave applications, balances, or approval.
+    employee_profile:
+    Questions about the employee's own profile,
+    department, employee code, job title or hire date.
 
-    General:
+    check_leave_status:
+    Questions about existing leave requests,
+    pending applications, approvals or rejections.
+
+    company_policy:
+    Questions about company rules, leave entitlements,
+    office timings and handbook information.
+
+    submit_leave_request:
+    The employee wants to apply for or submit leave.
+
+    payment_query:
+    Questions about payments, refunds or transactions.
+
+    general_question:
     All other questions.
 
     Previous conversation:
     {previous_conversation}
 
-    Current customer message:
+    Current message:
     {message}
 
-    IMPORTANT:
-    - Consider previous conversation when the current
-      message is a follow-up question.
-    - Return ONLY one category name.
-    - Do not explain your answer.
-    - Do not return JSON.
+    RULES:
+    - Use previous conversation for follow-up questions.
+    - Choose the most relevant category and intent.
+    - Return valid JSON only.
+    - Do not include Markdown or explanations.
+
+    Example:
+    {{"category": "Account", "intent": "employee_profile"}}
     """
 
     result = llm.invoke(prompt)
 
-    category = result.content.strip().splitlines()[0].strip()
+    import json
 
-    allowed_categories = {
-        "payment": "Payment",
-        "account": "Account",
-        "leave": "Leave",
-        "general": "General"
-    }
+    try:
+        classification = json.loads(result.content.strip())
 
-    category = allowed_categories.get(
-        category.lower(),
-        "General"
-    )
+        allowed_categories = {
+            "Payment", "Account", "Leave", "General"
+        }
+
+        allowed_intents = {
+            "employee_profile",
+            "check_leave_status",
+            "company_policy",
+            "submit_leave_request",
+            "payment_query",
+            "general_question"
+        }
+
+        category = classification.get("category", "General")
+        intent = classification.get("intent", "general_question")
+
+        if category not in allowed_categories:
+            category = "General"
+
+        if intent not in allowed_intents:
+            intent = "general_question"
+
+    except (json.JSONDecodeError, AttributeError, TypeError):
+        category = "General"
+        intent = "general_question"
 
     print(f"Identified Category: {category}")
+    print(f"Identified Intent: {intent}")
 
     return {
         "category": category,
+        "intent": intent,
         "user_memories": user_memories
     }
 
+
+def extract_leave_details(message: str):
+
+    today = date.today().isoformat()
+
+    prompt = f"""
+    You are an employee leave request information extractor.
+
+    Today's date is: {today}
+
+    Extract:
+    1. leave_type: annual, sick, or unpaid.
+    2. start_date: YYYY-MM-DD.
+    3. end_date: YYYY-MM-DD.
+    4. reason: Short explanation.
+
+    RULES:
+    - Never invent missing information.
+    - Missing fields must be null.
+    - Convert relative dates using today's date.
+    - If only one date is provided, end_date must be null.
+    - If leave type is unclear, return null.
+    - Return valid JSON only.
+
+    Employee message:
+    {message}
+
+    Expected format:
+    {{
+        "leave_type": "annual",
+        "start_date": "2026-12-20",
+        "end_date": "2026-12-22",
+        "reason": "Personal work"
+    }}
+    """
+
+    try:
+        result = llm.invoke(prompt)
+        details = json.loads(result.content.strip())
+
+        leave_type = details.get("leave_type")
+
+        if leave_type not in {"annual", "sick", "unpaid"}:
+            leave_type = None
+
+        start_date = details.get("start_date")
+        end_date = details.get("end_date")
+        reason = details.get("reason")
+
+        # Validate date format
+        try:
+            if start_date:
+                date.fromisoformat(start_date)
+
+            if end_date:
+                date.fromisoformat(end_date)
+
+        except (ValueError, TypeError):
+            return {
+                "leave_type": leave_type,
+                "start_date": None,
+                "end_date": None,
+                "reason": reason,
+                "error": "invalid_date"
+            }
+
+        # Check date order
+        if start_date and end_date:
+            if date.fromisoformat(start_date) > date.fromisoformat(end_date):
+                return {
+                    "leave_type": leave_type,
+                    "start_date": start_date,
+                    "end_date": end_date,
+                    "reason": reason,
+                    "error": "end_date_before_start_date"
+                }
+
+        # Reject past dates
+        if start_date and date.fromisoformat(start_date) < date.today():
+            return {
+                "leave_type": leave_type,
+                "start_date": start_date,
+                "end_date": end_date,
+                "reason": reason,
+                "error": "past_date"
+            }
+
+        return {
+            "leave_type": leave_type,
+            "start_date": start_date,
+            "end_date": end_date,
+            "reason": reason.strip() if isinstance(reason, str) else None,
+            "error": None
+        }
+
+    except Exception as e:
+        print(f"Leave extraction error: {e}")
+
+        return {
+            "leave_type": None,
+            "start_date": None,
+            "end_date": None,
+            "reason": None,
+            "error": "extraction_error"
+        }
+
+
+def prepare_leave_confirmation(state):
+
+    message = state.get("message", "")
+    history = state.get("conversation_history", [])
+    user_messages = [
+    item.get("content", "")
+    for item in history
+    if item.get("role") == "user" and item.get("content")
+    ]
+    if len(user_messages) > 1:
+     extraction_message = "\n".join(user_messages[-4:])
+    else:
+     extraction_message = message
+
+    details = extract_leave_details(extraction_message)
+    
+    if details.get("error") == "end_date_before_start_date":
+     return {
+        "response": (
+            "Your end date cannot be earlier than your start date. "
+            "Please provide a valid leave period."
+        )
+    }
+
+    if details.get("error") == "past_date":
+     return {
+        "response": (
+            "You cannot submit a leave request with a past start date. "
+            "Please provide a future date."
+        )
+    }
+
+    if details.get("error") == "invalid_date":
+     return {
+        "response": "One or both dates are invalid. Please provide valid dates."
+    }
+
+    leave_type = details["leave_type"]
+    start_date = details["start_date"]
+    end_date = details["end_date"]
+    reason = details["reason"]
+
+    # Identify missing information
+    missing_fields = []
+
+    if not leave_type:
+        missing_fields.append("leave type (annual, sick, or unpaid)")
+
+    if not start_date:
+        missing_fields.append("start date")
+
+    if not end_date:
+        missing_fields.append("end date")
+
+    if missing_fields:
+
+        return {
+            "response": (
+                "I can help you submit a leave request. "
+                "Please provide the following information: "
+                + ", ".join(missing_fields)
+                + "."
+            )
+        }
+
+    # Save pending confirmation
+    save_pending_leave_confirmation(
+        conversation_id=state["conversation_id"],
+        user_id=state["user_id"],
+        employee_email=state["employee_email"],
+        leave_type=leave_type,
+        start_date=start_date,
+        end_date=end_date,
+        reason=reason
+    )
+
+    # Display confirmation summary
+    response = f"""
+Please review your leave request:
+
+- Leave type: {leave_type.title()}
+- Start date: {start_date}
+- End date: {end_date}
+- Reason: {reason or "Not provided"}
+
+Would you like me to submit this leave request?
+
+Please reply Yes to confirm or No to cancel.
+"""
+
+    return {
+        "response": response
+    }
 
 # --------------------------------------------------
 # NODE 2: RETRIEVE COMPANY KNOWLEDGE
@@ -571,9 +805,48 @@ def payment_handler(state):
 # NODE 4: ACCOUNT SUPPORT
 # --------------------------------------------------
 
-def account_handler(state):
 
-    return handle_support_request(state, "Account")
+
+async def account_handler(state):
+
+    updated_state = dict(state)
+
+    intent = state.get("intent", "general_question")
+
+    if intent == "employee_profile":
+
+        try:
+            profile = await get_employee_profile_from_mcp(
+                state["employee_email"]
+            )
+
+            profile_context = f"""
+            Verified employee profile retrieved through MCP:
+            Employee code: {profile['employee_code']}
+            Name: {profile['first_name']} {profile['last_name']}
+            Email: {profile['email']}
+            Department: {profile['department']}
+            Job title: {profile['job_title']}
+            Hire date: {profile['hire_date']}
+            Employment status: {
+                'Active' if profile['is_active'] else 'Inactive'
+            }
+            """
+
+            existing_context = state.get("employee_context", "")
+
+            updated_state["employee_context"] = (
+                existing_context + "\n" + profile_context
+            )
+
+            print("Employee profile retrieved through MCP successfully.")
+
+        except Exception as e:
+            print(f"MCP profile retrieval error: {e}")
+
+    return handle_support_request(updated_state, "Account")
+
+
 
 
 # --------------------------------------------------
@@ -589,9 +862,77 @@ def general_handler(state):
 # NODE 6: LEAVE SUPPORT
 # --------------------------------------------------
 
-def leave_handler(state):
 
-    return handle_support_request(state, "Leave")
+
+async def leave_handler(state):
+
+    updated_state = dict(state)
+
+    intent = state.get("intent", "general_question")
+    
+    if intent == "submit_leave_request":
+     return prepare_leave_confirmation(state)
+
+    if intent == "check_leave_status":
+
+        try:
+            email = state["employee_email"]
+
+            message = state.get("message", "").lower()
+
+            status_filter = "all"
+
+            if "pending" in message:
+                status_filter = "pending"
+            elif "approved" in message:
+                status_filter = "approved"
+            elif "rejected" in message:
+                status_filter = "rejected"
+
+            requests = await get_my_leave_requests_from_mcp(
+                email=email,
+                status_filter=status_filter
+            )
+
+            if requests:
+
+                leave_context = (
+                    "\nVerified leave records retrieved through MCP:\n"
+                )
+
+                for request in requests:
+                    leave_context += f"""
+                    Request ID: {request['id']}
+                    Leave Type: {request['leave_type']}
+                    Start Date: {request['start_date']}
+                    End Date: {request['end_date']}
+                    Reason: {request['reason']}
+                    Status: {request['status']}
+                    Review Note: {
+                        request.get('review_note') or 'Not available'
+                    }
+                    """
+
+            else:
+                leave_context = (
+                    "\nMCP verified that this employee currently "
+                    "has no leave requests matching the requested filter.\n"
+                )
+
+            existing_context = state.get("employee_context", "")
+
+            updated_state["employee_context"] = (
+                existing_context + "\n" + leave_context
+            )
+
+            print("Leave records retrieved through MCP successfully.")
+
+        except Exception as e:
+            print(f"MCP leave retrieval error: {e}")
+
+    return handle_support_request(updated_state, "Leave")
+
+
 
 def summarize_conversation(history):
 

@@ -26,8 +26,6 @@ from io import BytesIO
 from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel, EmailStr, Field
 
-from graph import app as graph_app
-
 from auth import (
     create_user,
     delete_user_account,
@@ -50,7 +48,10 @@ from chat_db import (
     save_message,
     get_user_conversations,
     get_conversation_messages,
-    delete_conversation
+    delete_conversation,
+    get_pending_leave_confirmation,
+    update_leave_confirmation_status,
+    update_pending_leave_details
 )
 
 from user_memory import (
@@ -103,6 +104,8 @@ from document_summarizer import (
     extract_document_text,
     summarize_document
 )
+from graph import initialize_graph
+from mcp_client import submit_leave_request_from_mcp
 
 def format_extracted_information(information: dict) -> str:
     lines = []
@@ -138,6 +141,16 @@ api = FastAPI(
     description="Customer support API with authentication and persistent chat history",
     version="4.0"
 )
+
+graph_app = None
+checkpoint_connection = None
+
+@api.on_event("startup")
+async def startup_event():
+
+    global graph_app, checkpoint_connection
+
+    graph_app, checkpoint_connection = await initialize_graph()
 
 BASE_DIR = Path(__file__).resolve().parent
 logger = logging.getLogger(__name__)
@@ -1549,9 +1562,39 @@ def answer_profile_question(
         return f"Your phone number is {phone}."
     return f"Your name is {name}."
 
+def get_confirmation_intent(message: str):
+    normalized = message.strip().lower()
+
+    yes_responses = {
+        "yes",
+        "yes please",
+        "confirm",
+        "confirm it",
+        "submit",
+        "submit it",
+        "proceed",
+        "go ahead"
+    }
+
+    no_responses = {
+        "no",
+        "no thanks",
+        "cancel",
+        "cancel it",
+        "don't submit",
+        "do not submit"
+    }
+
+    if normalized in yes_responses:
+        return "yes"
+
+    if normalized in no_responses:
+        return "no"
+
+    return None
 
 @api.post("/chat")
-def chat(
+async def chat(
     request: ChatRequest,
     current_user: dict = Depends(get_current_user)
 ):
@@ -1608,6 +1651,182 @@ def chat(
         role="user",
         content=user_message
     )
+    # ========================================
+    # HANDLE PENDING LEAVE CONFIRMATION
+    # ========================================
+
+    pending_leave = get_pending_leave_confirmation(
+        user_id=user_id,
+        conversation_id=conversation_id
+    )
+
+    if pending_leave:
+        confirmation = get_confirmation_intent(user_message)
+
+        if confirmation is None and user_message.lower().startswith("reason"):
+            new_reason = (
+                user_message.split(" ", 1)[1].strip()
+                if " " in user_message
+                else ""
+            )
+
+            if not new_reason:
+                response = "Please provide the reason for your leave."
+            else:
+                updated = update_pending_leave_details(
+                    user_id=user_id,
+                    conversation_id=conversation_id,
+                    reason=new_reason
+                )
+                if updated:
+                    response = (
+                        "Your leave request has been updated:\n\n"
+                        f"- Leave type: {pending_leave['leave_type'].title()}\n"
+                        f"- Start date: {pending_leave['start_date']}\n"
+                        f"- End date: {pending_leave['end_date']}\n"
+                        f"- Reason: {new_reason}\n\n"
+                        "Would you like me to submit this leave request?\n"
+                        "Please reply Yes to confirm or No to cancel."
+                    )
+                else:
+                    response = (
+                        "Your leave request could not be updated. "
+                        "Please start again."
+                    )
+
+            save_message(
+                conversation_id=conversation_id,
+                role="assistant",
+                content=response,
+                category="Leave"
+            )
+            return {
+                "conversation_id": conversation_id,
+                "category": "Leave",
+                "response": response
+            }
+
+        if confirmation == "yes":
+            if pending_leave["employee_email"] != current_user["email"]:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Leave confirmation identity mismatch."
+                )
+
+            updated = update_leave_confirmation_status(
+                user_id=user_id,
+                conversation_id=conversation_id,
+                status="submitting"
+            )
+
+            if not updated:
+                raise HTTPException(
+                    status_code=409,
+                    detail="This leave request is no longer pending."
+                )
+
+            try:
+                result = await submit_leave_request_from_mcp(
+                    email=current_user["email"],
+                    leave_type=pending_leave["leave_type"],
+                    start_date=pending_leave["start_date"],
+                    end_date=pending_leave["end_date"],
+                    reason=pending_leave["reason"] or ""
+                )
+
+                update_leave_confirmation_status(
+                    user_id=user_id,
+                    conversation_id=conversation_id,
+                    status="submitted",
+                    request_id=result["request_id"]
+                )
+
+                response = (
+                    "Your leave request has been submitted successfully!\n\n"
+                    f"Request ID: {result['request_id']}\n"
+                    f"Leave Type: {result['leave_type'].title()}\n"
+                    f"Start Date: {result['start_date']}\n"
+                    f"End Date: {result['end_date']}\n"
+                    "Status: Pending approval."
+                )
+            except Exception as e:
+                print(f"Leave submission failed: {e}")
+
+                update_leave_confirmation_status(
+                    user_id=user_id,
+                    conversation_id=conversation_id,
+                    status="pending"
+                )
+
+                error_message = str(e).lower()
+                if "overlap" in error_message:
+                    response = (
+                        "Your leave request could not be submitted because "
+                        "it overlaps with an existing pending or approved "
+                        "leave request. Please choose different dates."
+                    )
+                else:
+                    response = (
+                        "I couldn't submit your leave request due to a system "
+                        "error. Your confirmation is still pending. "
+                        "Please try again later."
+                    )
+
+            save_message(
+                conversation_id=conversation_id,
+                role="assistant",
+                content=response,
+                category="Leave"
+            )
+
+            return {
+                "conversation_id": conversation_id,
+                "category": "Leave",
+                "response": response
+            }
+
+        if confirmation == "no":
+            update_leave_confirmation_status(
+                user_id=user_id,
+                conversation_id=conversation_id,
+                status="cancelled"
+            )
+
+            response = (
+                "Your pending leave request has been cancelled. "
+                "No leave application was submitted."
+            )
+
+            save_message(
+                conversation_id=conversation_id,
+                role="assistant",
+                content=response,
+                category="Leave"
+            )
+
+            return {
+                "conversation_id": conversation_id,
+                "category": "Leave",
+                "response": response
+            }
+
+        response = (
+            "Your leave request is still awaiting confirmation. "
+            "Please reply exactly 'Yes' to submit or 'No' to cancel."
+        )
+
+        save_message(
+            conversation_id=conversation_id,
+            role="assistant",
+            content=response,
+            category="Leave"
+        )
+
+        return {
+            "conversation_id": conversation_id,
+            "category": "Leave",
+            "response": response
+        }
 
     profile = get_user_profile(
         user_id=user_id,
@@ -1651,32 +1870,27 @@ def chat(
             f"conversation:{conversation_id}"
         )
 
-    
     initial_state = {
-    "message": user_message,
-
-    "user_id": user_id,
-
-    "category": "",
-
-    "context": "",
-
-    "user_memories": "",
-
-    "employee_context": employee_context,
-
-    "document_context": document_context,
-
-    "response": "",
-
-    # Current user message
-    "chat_history": [
-        {
-            "role": "user",
-            "content": user_message
-        }
-    ]
-}
+        "message": user_message,
+        "conversation_id": conversation_id,
+        "user_id": user_id,
+        "employee_email": current_user["email"],
+        "role": current_user["role"],
+        "category": "",
+        "intent": "",
+        "context": "",
+        "user_memories": "",
+        "employee_context": employee_context,
+        "document_context": document_context,
+        "conversation_history": conversation_messages,
+        "response": "",
+        "chat_history": [
+            {
+                "role": "user",
+                "content": user_message
+            }
+        ]
+    }
     config = {
         "configurable": {
             "thread_id": thread_id
@@ -1684,9 +1898,8 @@ def chat(
     }
 
     try:
-
         # Execute LangGraph
-        result = graph_app.invoke(
+        result = await graph_app.ainvoke(
             initial_state,
             config=config
         )

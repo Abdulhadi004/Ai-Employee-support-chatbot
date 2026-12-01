@@ -55,6 +55,47 @@ def initialize_chat_database():
 
             )
         """)
+        
+                # Pending leave confirmations
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS pending_leave_confirmations (
+
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+
+                conversation_id TEXT NOT NULL UNIQUE,
+
+                user_id INTEGER NOT NULL,
+
+                employee_email TEXT NOT NULL,
+
+                leave_type TEXT NOT NULL,
+
+                start_date TEXT NOT NULL,
+
+                end_date TEXT NOT NULL,
+
+                reason TEXT,
+
+                status TEXT NOT NULL DEFAULT 'pending'
+                    CHECK(status IN (
+                        'pending',
+                        'submitting',
+                        'submitted',
+                        'cancelled'
+                    )),
+
+                request_id INTEGER,
+
+                created_at TEXT NOT NULL,
+
+                updated_at TEXT NOT NULL,
+
+                FOREIGN KEY (conversation_id)
+                    REFERENCES conversations(id)
+                    ON DELETE CASCADE
+
+            )
+        """)
 
         # Messages table
         connection.execute("""
@@ -302,6 +343,157 @@ def delete_conversation(user_id, conversation_id):
 
         connection.close()
 
+def save_pending_leave_confirmation(
+    conversation_id,
+    user_id,
+    employee_email,
+    leave_type,
+    start_date,
+    end_date,
+    reason=None
+):
+    connection = get_chat_db()
+    now = datetime.now(timezone.utc).isoformat()
+
+    try:
+        connection.execute("""
+            INSERT INTO pending_leave_confirmations (
+                conversation_id,
+                user_id,
+                employee_email,
+                leave_type,
+                start_date,
+                end_date,
+                reason,
+                status,
+                created_at,
+                updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+
+            ON CONFLICT(conversation_id)
+            DO UPDATE SET
+                employee_email = excluded.employee_email,
+                leave_type = excluded.leave_type,
+                start_date = excluded.start_date,
+                end_date = excluded.end_date,
+                reason = excluded.reason,
+                status = 'pending',
+                request_id = NULL,
+                created_at = excluded.created_at,
+                updated_at = excluded.updated_at
+        """, (
+            conversation_id,
+            user_id,
+            employee_email,
+            leave_type,
+            start_date,
+            end_date,
+            reason,
+            now,
+            now
+        ))
+
+        connection.commit()
+
+    finally:
+        connection.close()
+
+
+def get_pending_leave_confirmation(user_id, conversation_id):
+    connection = get_chat_db()
+
+    try:
+        record = connection.execute("""
+            SELECT *
+            FROM pending_leave_confirmations
+            WHERE user_id = ?
+                AND conversation_id = ?
+                AND status = 'pending'
+        """, (
+            user_id,
+            conversation_id
+        )).fetchone()
+
+        return dict(record) if record else None
+
+    finally:
+        connection.close()
+
+
+def update_leave_confirmation_status(
+    user_id,
+    conversation_id,
+    status,
+    request_id=None
+):
+    allowed_statuses = {
+        "pending",
+        "submitting",
+        "submitted",
+        "cancelled"
+    }
+
+    if status not in allowed_statuses:
+        raise ValueError("Invalid confirmation status.")
+
+    connection = get_chat_db()
+    now = datetime.now(timezone.utc).isoformat()
+
+    try:
+        cursor = connection.execute("""
+            UPDATE pending_leave_confirmations
+            SET status = ?,
+                request_id = ?,
+                updated_at = ?
+            WHERE user_id = ?
+                AND conversation_id = ?
+                AND status IN ('pending', 'submitting')
+        """, (
+            status,
+            request_id,
+            now,
+            user_id,
+            conversation_id
+        ))
+
+        connection.commit()
+
+        return cursor.rowcount > 0
+
+    finally:
+        connection.close()
+        
+
+def update_pending_leave_details(
+    user_id,
+    conversation_id,
+    reason=None
+):
+    connection = get_chat_db()
+    now = datetime.now(timezone.utc).isoformat()
+
+    try:
+        cursor = connection.execute("""
+            UPDATE pending_leave_confirmations
+            SET reason = ?,
+                updated_at = ?
+            WHERE user_id = ?
+                AND conversation_id = ?
+                AND status = 'pending'
+        """, (
+            reason,
+            now,
+            user_id,
+            conversation_id
+        ))
+
+        connection.commit()
+
+        return cursor.rowcount > 0
+
+    finally:
+        connection.close()
 
 # ========================================
 # INITIALIZE DATABASE ON IMPORT

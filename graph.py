@@ -1,8 +1,7 @@
 from pathlib import Path
-import sqlite3
-
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+import aiosqlite
 from langgraph.graph import StateGraph, START, END
-from langgraph.checkpoint.sqlite import SqliteSaver
 
 from state import SupportState
 
@@ -88,22 +87,22 @@ workflow.add_edge("general", END)
 # ----------------------------------
 
 BASE_DIR = Path(__file__).resolve().parent
-
 CHECKPOINT_DB = BASE_DIR / "checkpoints.sqlite"
 
-# Create SQLite connection
-connection = sqlite3.connect(
-    str(CHECKPOINT_DB),
-    check_same_thread=False
-)
+async def initialize_graph():
 
-# Initialize persistent checkpointer
-memory = SqliteSaver(connection)
+    connection = await aiosqlite.connect(
+        str(CHECKPOINT_DB)
+    )
 
-# Create checkpoint tables if they do not exist
-memory.setup()
+    memory = AsyncSqliteSaver(connection)
 
-# Compile graph with persistent memory
-app = workflow.compile(checkpointer=memory)
+    await memory.setup()
 
-print("LangGraph initialized with SQLite persistent memory.")
+    graph = workflow.compile(
+        checkpointer=memory
+    )
+
+    print("LangGraph initialized with async SQLite persistent memory.")
+
+    return graph, connection

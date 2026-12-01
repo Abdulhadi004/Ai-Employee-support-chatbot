@@ -10,9 +10,22 @@ class SupportState(TypedDict):
 
     # Customer account ID
     user_id: int
+    
+    # Trusted identity supplied by FastAPI
+    employee_email: str
+
+    # Authenticated user's application role
+    role: str
 
     # Message classification
     category: str
+    
+    # Specific employee request intent
+    intent: str
+    
+    conversation_id: str
+    
+    conversation_history: list[dict]
 
     # Retrieved company knowledge
     context: str
@@ -37,3 +50,4 @@ class SupportState(TypedDict):
 
     # Previous user and assistant messages
     chat_history: Annotated[list[dict], operator.add]
+    
