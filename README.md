@@ -12,6 +12,8 @@ The system includes a customer-facing chat interface and separate HR dashboards 
 - **Persistent chat history and user memory** using SQLite
 - **JWT authentication** with employee, HR admin, and super-admin roles
 - **OCR document extraction** for identity cards and payment cards
+- **Validated Cloudflare image generation**: PNG/JPEG/WebP only, up to 10 MiB and 4096 px per dimension
+- **Generated-image storage management**: 500 MiB cap, automatic 30-day cleanup, super-admin monitoring
 - **Audio transcription** for voice chat
 - **Employee registration and approval workflow**
 - **Department management and HR reports**
@@ -25,6 +27,7 @@ The system includes a customer-facing chat interface and separate HR dashboards 
 |---|---|---|
 | Customer chat | `http://localhost:8000/` | Login, chat, voice input, conversations, and memories |
 | HR administration | `http://localhost:8000/admin` | Employees, departments, registrations, leave reviews, attendance, and reports |
+| Image storage status | `GET /admin/image-storage` | Super-admin view of generated-image storage usage |
 | Employee leave | `http://localhost:8000/leave` | Submit and review personal leave requests |
 | Swagger documentation | `http://localhost:8000/docs` | Interactive REST API documentation |
 | Health check | `http://localhost:8000/health` | Service status |
@@ -53,6 +56,7 @@ The system includes a customer-facing chat interface and separate HR dashboards 
 ├── ingest.py               # Knowledge-base ingestion script
 ├── hr_db.py                # HR, attendance, and leave database operations
 ├── chat_db.py              # Conversation persistence
+├── generated_image_storage.py # Generated image quota and retention
 ├── user_memory.py          # User preference and memory storage
 ├── image_ocr.py            # Image preprocessing and OCR
 ├── document_extractor.py   # Document classification and extraction
@@ -117,6 +121,9 @@ SMTP_USERNAME=mychatbot@gmail.com
 SMTP_PASSWORD=your_16_character_app_password
 SMTP_FROM_EMAIL=mychatbot@gmail.com
 APP_BASE_URL=http://127.0.0.1:8000
+
+# Optional: maximum image generations per user in a rolling hour (default: 5)
+IMAGE_GENERATION_MAX_REQUESTS_PER_HOUR=5
 ```
 
 Generate a secure JWT secret with:

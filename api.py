@@ -1,4 +1,5 @@
 
+import asyncio
 from pathlib import Path
 from uuid import uuid4
 import sqlite3
@@ -45,6 +46,7 @@ from email_verification import send_verification_email
 from chat_db import (
     create_conversation,
     get_user_conversation,
+    get_conversation_owner_id,
     save_message,
     get_user_conversations,
     get_conversation_messages,
@@ -106,6 +108,31 @@ from document_summarizer import (
 )
 from graph import initialize_graph
 from mcp_client import submit_leave_request_from_mcp
+from image_rate_limit import record_image_generation_request
+from image_validation import (
+    ImageValidationError,
+    validate_cloudflare_image
+)
+from generated_image_storage import (
+    GENERATED_IMAGE_RETENTION_DAYS,
+    MAX_GENERATED_IMAGE_STORAGE_BYTES,
+    GeneratedImageStorageLimitError,
+    cleanup_expired_generated_images,
+    get_generated_image_storage_usage,
+    save_generated_image
+)
+from image_request_validation import (
+    MAX_IMAGE_GENERATION_BODY_BYTES,
+    ImageGenerationBodyLimitMiddleware
+)
+from cloudflare_errors import (
+    CONNECTION_ERROR_MESSAGE,
+    PROVIDER_ERROR_MESSAGE,
+    TIMEOUT_ERROR_MESSAGE,
+    classify_cloudflare_failure
+)
+import httpx
+from fastapi.staticfiles import StaticFiles
 
 def format_extracted_information(information: dict) -> str:
     lines = []
@@ -141,25 +168,97 @@ api = FastAPI(
     description="Customer support API with authentication and persistent chat history",
     version="4.0"
 )
+api.add_middleware(
+    ImageGenerationBodyLimitMiddleware,
+    max_body_bytes=MAX_IMAGE_GENERATION_BODY_BYTES
+)
+BASE_DIR = Path(__file__).resolve().parent
 
+GENERATED_IMAGES_DIR = BASE_DIR / "generated_images"
+
+GENERATED_IMAGES_DIR.mkdir(
+    parents=True,
+    exist_ok=True
+)
+
+api.mount(
+    "/generated_images",
+    StaticFiles(directory=str(GENERATED_IMAGES_DIR)),
+    name="generated_images"
+)
 graph_app = None
 checkpoint_connection = None
+image_cleanup_task = None
 
 @api.on_event("startup")
 async def startup_event():
 
-    global graph_app, checkpoint_connection
+    global graph_app, checkpoint_connection, image_cleanup_task
 
     graph_app, checkpoint_connection = await initialize_graph()
+    image_cleanup_task = asyncio.create_task(
+        generated_image_cleanup_loop()
+    )
+
+
+@api.on_event("shutdown")
+async def shutdown_event():
+    global image_cleanup_task
+
+    if image_cleanup_task is None:
+        return
+
+    image_cleanup_task.cancel()
+    try:
+        await image_cleanup_task
+    except asyncio.CancelledError:
+        pass
+
+    image_cleanup_task = None
 
 BASE_DIR = Path(__file__).resolve().parent
 logger = logging.getLogger(__name__)
+
+IMAGE_CLEANUP_INTERVAL_SECONDS = 24 * 60 * 60
+
+
+async def generated_image_cleanup_loop():
+    while True:
+        try:
+            deleted_count = await asyncio.to_thread(
+                cleanup_expired_generated_images,
+                GENERATED_IMAGES_DIR
+            )
+        except (OSError, sqlite3.Error):
+            logger.exception("Could not clean up expired generated images.")
+        else:
+            if deleted_count:
+                logger.info(
+                    "Removed %s expired generated image files.",
+                    deleted_count
+                )
+
+        await asyncio.sleep(IMAGE_CLEANUP_INTERVAL_SECONDS)
 
 # ========================================
 # TAVILY WEB SEARCH CONFIGURATION
 # ========================================
 
 load_dotenv(BASE_DIR / ".env")
+
+try:
+    IMAGE_GENERATION_MAX_REQUESTS_PER_HOUR = int(
+        os.getenv("IMAGE_GENERATION_MAX_REQUESTS_PER_HOUR", "5")
+    )
+except ValueError as error:
+    raise ValueError(
+        "IMAGE_GENERATION_MAX_REQUESTS_PER_HOUR must be a positive integer."
+    ) from error
+
+if IMAGE_GENERATION_MAX_REQUESTS_PER_HOUR <= 0:
+    raise ValueError(
+        "IMAGE_GENERATION_MAX_REQUESTS_PER_HOUR must be a positive integer."
+    )
 
 TAVILY_API_KEY = os.getenv("TAVILY_API_KEY")
 
@@ -256,6 +355,14 @@ class AttendanceRequest(BaseModel):
 class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=5000)
     conversation_id: str | None = None
+class ImageGenerationRequest(BaseModel):
+
+    prompt: str = Field(
+        min_length=3,
+        max_length=2000
+    )
+
+    conversation_id: str | None = Field(default=None, max_length=100)
 class WebSearchRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=500)
     conversation_id: str | None = None
@@ -315,6 +422,28 @@ def admin_home():
         )
 
     return FileResponse(ADMIN_FRONTEND_FILE)
+
+
+@api.get("/admin/image-storage")
+def image_storage_status(
+    current_user: dict = Depends(require_roles("super_admin"))
+):
+    usage = get_generated_image_storage_usage(GENERATED_IMAGES_DIR)
+    used_bytes = usage["used_bytes"]
+
+    return {
+        **usage,
+        "limit_bytes": MAX_GENERATED_IMAGE_STORAGE_BYTES,
+        "available_bytes": max(
+            0,
+            MAX_GENERATED_IMAGE_STORAGE_BYTES - used_bytes
+        ),
+        "usage_percent": round(
+            used_bytes / MAX_GENERATED_IMAGE_STORAGE_BYTES * 100,
+            2
+        ),
+        "retention_days": GENERATED_IMAGE_RETENTION_DAYS
+    }
 
 
 @api.get("/leave", include_in_schema=False)
@@ -1941,6 +2070,225 @@ async def chat(
             status_code=500,
             detail="Something went wrong while processing your message."
         )
+
+
+@api.post("/generate-image")
+async def generate_image(
+    request: ImageGenerationRequest,
+    current_user: dict = Depends(get_current_user)
+):
+    user_id = current_user["id"]
+
+    prompt = re.sub(r"\s+", " ", request.prompt).strip()
+
+    if not prompt:
+        raise HTTPException(
+            status_code=400,
+            detail="Image prompt cannot be empty."
+        )
+
+    # Get or create conversation
+    conversation_id = request.conversation_id or str(uuid4())
+
+    if len(conversation_id) > 100:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid conversation ID."
+        )
+
+    conversation = get_user_conversation(
+        user_id,
+        conversation_id
+    )
+
+    if not conversation:
+        if get_conversation_owner_id(conversation_id) is not None:
+            raise HTTPException(
+                status_code=404,
+                detail="Conversation not found."
+            )
+
+        try:
+            create_conversation(
+                user_id=user_id,
+                conversation_id=conversation_id,
+                title=prompt[:60]
+            )
+        except sqlite3.IntegrityError:
+            raise HTTPException(
+                status_code=409,
+                detail="Conversation ID is already in use."
+            )
+
+    # Cloudflare credentials
+    account_id = os.getenv("CLOUDFLARE_ACCOUNT_ID")
+    api_token = os.getenv("CLOUDFLARE_API_TOKEN")
+
+    if not account_id or not api_token:
+        raise HTTPException(
+            status_code=500,
+            detail="Image generation service is not configured."
+        )
+
+    # Cloudflare FLUX.1 Schnell endpoint
+    url = (
+        "https://api.cloudflare.com/client/v4/accounts/"
+        f"{account_id}/ai/run/"
+        "@cf/black-forest-labs/flux-1-schnell"
+    )
+
+    headers = {
+        "Authorization": f"Bearer {api_token}",
+        "Content-Type": "application/json"
+    }
+
+    payload = {
+        "prompt": prompt
+    }
+
+    if not record_image_generation_request(
+        user_id,
+        IMAGE_GENERATION_MAX_REQUESTS_PER_HOUR
+    ):
+        raise HTTPException(
+            status_code=429,
+            detail="Image generation limit reached. Try again later."
+        )
+
+    # Call Cloudflare
+    try:
+        transport = httpx.AsyncHTTPTransport(retries=0)
+        async with httpx.AsyncClient(
+            timeout=120.0,
+            transport=transport
+        ) as client:
+            response = await client.post(
+                url,
+                headers=headers,
+                json=payload
+            )
+
+        response.raise_for_status()
+        try:
+            data = response.json()
+        except ValueError as error:
+            logger.warning("Cloudflare returned invalid image-generation JSON.")
+            raise HTTPException(
+                status_code=502,
+                detail=PROVIDER_ERROR_MESSAGE
+            ) from error
+
+        if not isinstance(data, dict) or data.get("success") is not True:
+            category, detail = classify_cloudflare_failure(
+                response.status_code,
+                data
+            )
+            logger.warning(
+                "Cloudflare image generation failed (category=%s).",
+                category
+            )
+            raise HTTPException(
+                status_code=502,
+                detail=detail
+            )
+
+        result = data.get("result")
+        if not isinstance(result, dict):
+            logger.warning("Cloudflare response did not contain an image.")
+            raise HTTPException(
+                status_code=502,
+                detail=PROVIDER_ERROR_MESSAGE
+            )
+
+        image_base64 = result.get("image")
+        if image_base64 is None:
+            logger.warning("Cloudflare response did not contain image data.")
+            raise HTTPException(
+                status_code=502,
+                detail=PROVIDER_ERROR_MESSAGE
+            )
+
+        try:
+            image_bytes, image_format = validate_cloudflare_image(image_base64)
+        except ImageValidationError as error:
+            logger.warning("Cloudflare returned an invalid generated image.")
+            raise HTTPException(
+                status_code=502,
+                detail=PROVIDER_ERROR_MESSAGE
+            ) from error
+
+        try:
+            image_path = save_generated_image(
+                GENERATED_IMAGES_DIR,
+                image_bytes,
+                image_format
+            )
+        except GeneratedImageStorageLimitError as error:
+            raise HTTPException(
+                status_code=507,
+                detail="Generated image storage limit reached."
+            ) from error
+
+        image_url = f"/generated_images/{image_path.name}"
+
+        # Save prompt and image reference
+        save_message(
+            conversation_id=conversation_id,
+            role="user",
+            content=prompt,
+            category="Image Generation"
+        )
+
+        save_message(
+            conversation_id=conversation_id,
+            role="assistant",
+            content="Here is your generated image.",
+            category="Image Generation",
+            image_url=image_url
+        )
+
+        return {
+            "conversation_id": conversation_id,
+            "response": "Image generated successfully.",
+            "image_url": image_url,
+            "prompt": prompt,
+            "category": "Image Generation"
+        }
+
+    except httpx.HTTPStatusError as e:
+        try:
+            error_payload = e.response.json()
+        except ValueError:
+            error_payload = e.response.text[:4096]
+
+        category, detail = classify_cloudflare_failure(
+            e.response.status_code,
+            error_payload
+        )
+        logger.warning(
+            "Cloudflare image request failed (HTTP %s, category=%s).",
+            e.response.status_code,
+            category
+        )
+
+        raise HTTPException(
+            status_code=502,
+            detail=detail
+        ) from e
+
+    except httpx.TimeoutException as e:
+        logger.warning("Cloudflare image generation timed out.")
+        raise HTTPException(
+            status_code=502,
+            detail=TIMEOUT_ERROR_MESSAGE
+        ) from e
+
+    except httpx.RequestError as e:
+        logger.warning("Cloudflare image generation connection failed.")
+        raise HTTPException(
+            status_code=502,
+            detail=CONNECTION_ERROR_MESSAGE
+        ) from e
 
 
 @api.post("/voice-chat")

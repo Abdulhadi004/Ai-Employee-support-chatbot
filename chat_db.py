@@ -218,6 +218,20 @@ def get_user_conversation(user_id, conversation_id):
         connection.close()
 
 
+def get_conversation_owner_id(conversation_id):
+    connection = get_chat_db()
+
+    try:
+        conversation = connection.execute(
+            "SELECT user_id FROM conversations WHERE id = ?",
+            (conversation_id,)
+        ).fetchone()
+        return conversation["user_id"] if conversation else None
+
+    finally:
+        connection.close()
+
+
 # ========================================
 # SAVE MESSAGE
 # ========================================

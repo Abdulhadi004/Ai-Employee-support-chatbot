@@ -346,15 +346,93 @@
         .generated-image {
             display: block;
             max-width: 100%;
+            max-height: min(40vh, 360px);
             height: auto;
-            margin-top: 10px;
+            object-fit: contain;
             border-radius: 8px;
         }
 
-        .download-image-link {
+        .generated-image-preview {
+            position: relative;
             display: inline-block;
-            margin-top: 8px;
-            color: #2563eb;
+            max-width: 100%;
+            margin-top: 10px;
+        }
+
+        .image-preview-actions {
+            position: absolute;
+            right: 8px;
+            bottom: 8px;
+            display: flex;
+            gap: 6px;
+        }
+
+        .image-preview-button,
+        .image-download-button {
+            display: grid;
+            width: 30px;
+            height: 30px;
+            place-items: center;
+            padding: 6px;
+            border: 1px solid #ffffff99;
+            border-radius: 50%;
+            background: #111827dd;
+            color: white;
+        }
+
+        .image-preview-button:hover,
+        .image-download-button:hover {
+            background: #1f2937;
+        }
+
+        .image-preview-button svg,
+        .image-download-button svg {
+            width: 16px;
+            height: 16px;
+        }
+
+        #generatedImageDialog {
+            width: 100vw;
+            max-width: none;
+            height: 100vh;
+            max-height: none;
+            margin: 0;
+            padding: 56px 24px 24px;
+            overflow: hidden;
+            border: 0;
+            background: #111827f2;
+        }
+
+        #generatedImageDialog[open] {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+        }
+
+        #generatedImageDialog::backdrop {
+            background: #111827ee;
+        }
+
+        #generatedImageFullView {
+            display: block;
+            max-width: 100%;
+            max-height: 100%;
+            object-fit: contain;
+        }
+
+        .image-preview-close {
+            position: fixed;
+            top: 14px;
+            right: 18px;
+            width: 42px;
+            height: 42px;
+            padding: 0;
+            border: 1px solid #ffffff66;
+            border-radius: 50%;
+            background: #374151;
+            color: white;
+            font-size: 26px;
+            line-height: 1;
         }
 
         .welcome {
@@ -751,7 +829,7 @@
         id="voiceButton"
         class="icon-button voice-button"
         title="Record voice message">
-    🎤
+    🎧
 </button>
 
     <!-- Normal send button -->
@@ -792,6 +870,16 @@
     </div>
 </dialog>
 
+<dialog id="generatedImageDialog" aria-label="Generated image preview">
+    <button
+        class="image-preview-close"
+        id="closeGeneratedImagePreview"
+        type="button"
+        aria-label="Close image preview"
+    >×</button>
+    <img id="generatedImageFullView" alt="">
+</dialog>
+
 
 <script>
 
@@ -817,6 +905,8 @@ const authButton = document.getElementById("authButton");
 const resendVerificationButton = document.getElementById("resendVerificationButton");
 
 const chatMessages = document.getElementById("chatMessages");
+const generatedImageDialog = document.getElementById("generatedImageDialog");
+const generatedImageFullView = document.getElementById("generatedImageFullView");
 const messageInput = document.getElementById("messageInput");
 const sendButton = document.getElementById("sendButton");
 const statusText = document.getElementById("status");
@@ -1203,18 +1293,53 @@ function addMessage(content, role, category = "", sources = [], imageUrl = null)
     div.appendChild(text);
 
     if (imageUrl) {
+        const preview = document.createElement("div");
+        preview.className = "generated-image-preview";
+
         const image = document.createElement("img");
         image.className = "generated-image";
         image.src = imageUrl;
         image.alt = content;
-        div.appendChild(image);
+        preview.appendChild(image);
+
+        const previewActions = document.createElement("div");
+        previewActions.className = "image-preview-actions";
+
+        const previewButton = document.createElement("button");
+        previewButton.className = "image-preview-button";
+        previewButton.type = "button";
+        previewButton.title = "View image full screen";
+        previewButton.setAttribute("aria-label", "View image full screen");
+        previewButton.innerHTML = `
+            <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <path d="M8 3H3v5M16 3h5v5M3 16v5h5m13-5v5h-5"
+                    stroke="currentColor" stroke-width="2"
+                    stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+        `;
+        previewButton.addEventListener("click", () => {
+            generatedImageFullView.src = imageUrl;
+            generatedImageFullView.alt = content || "Generated image";
+            generatedImageDialog.showModal();
+        });
+        previewActions.appendChild(previewButton);
 
         const downloadLink = document.createElement("a");
-        downloadLink.className = "download-image-link";
+        downloadLink.className = "image-download-button";
         downloadLink.href = imageUrl;
         downloadLink.download = "";
-        downloadLink.textContent = "Download image";
-        div.appendChild(downloadLink);
+        downloadLink.title = "Download image";
+        downloadLink.setAttribute("aria-label", "Download image");
+        downloadLink.innerHTML = `
+            <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <path d="M12 3v12m0 0 5-5m-5 5-5-5M5 19h14"
+                    stroke="currentColor" stroke-width="2"
+                    stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+        `;
+        previewActions.appendChild(downloadLink);
+        preview.appendChild(previewActions);
+        div.appendChild(preview);
     }
 
     // Display web search sources
@@ -1628,7 +1753,7 @@ await loadConversations();
     } catch (error) {
 
         addMessage(
-            "Error: " + error.message,
+            isImageGeneration ? error.message : "Error: " + error.message,
             "assistant"
         );
 
@@ -1790,6 +1915,17 @@ document.getElementById("closeProfileButton").addEventListener("click", () => {
     document.getElementById("profileDialog").close();
 });
 
+document.getElementById("closeGeneratedImagePreview").addEventListener(
+    "click",
+    () => generatedImageDialog.close()
+);
+
+generatedImageDialog.addEventListener("click", event => {
+    if (event.target === generatedImageDialog) {
+        generatedImageDialog.close();
+    }
+});
+
 
 /* CHECK SESSION WHEN PAGE LOADS */
 
@@ -1880,7 +2016,7 @@ voiceButton.title = "Stop recording";
 
         isRecording = false;
 
-        voiceButton.textContent = "🎤";
+        voiceButton.textContent = "🎧";
 voiceButton.title = "Record voice message";
 
         document.getElementById("status").textContent =
@@ -2029,7 +2165,7 @@ sessionStorage.setItem("conversation_id", conversationId);
 await loadConversations();
 
         // Display recognized text
-        addMessage("🎤 " + data.transcribed_text, "user");
+        addMessage("🎧 " + data.transcribed_text, "user");
 
 addMessage(data.response, "assistant", data.category);
 
