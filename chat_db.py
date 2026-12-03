@@ -111,6 +111,8 @@ def initialize_chat_database():
                 content TEXT NOT NULL,
 
                 category TEXT,
+                
+                image_url TEXT,
 
                 created_at TEXT NOT NULL,
 
@@ -120,6 +122,16 @@ def initialize_chat_database():
 
             )
         """)
+        
+        columns = connection.execute(
+            "PRAGMA table_info(messages)"
+        ).fetchall()
+        column_names = [column[1] for column in columns]
+        if "image_url" not in column_names:
+         connection.execute(
+           "ALTER TABLE messages ADD COLUMN image_url TEXT"
+ )
+
 
         # Improve conversation lookup performance
         connection.execute("""
@@ -214,7 +226,8 @@ def save_message(
     conversation_id,
     role,
     content,
-    category=None
+    category=None,
+    image_url=None
 ):
 
     connection = get_chat_db()
@@ -229,14 +242,16 @@ def save_message(
                 role,
                 content,
                 category,
+                image_url,
                 created_at
             )
-            VALUES (?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?)
         """, (
             conversation_id,
             role,
             content,
             category,
+            image_url,
             now
         ))
 

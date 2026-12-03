@@ -343,6 +343,20 @@
             opacity: 0.7;
         }
 
+        .generated-image {
+            display: block;
+            max-width: 100%;
+            height: auto;
+            margin-top: 10px;
+            border-radius: 8px;
+        }
+
+        .download-image-link {
+            display: inline-block;
+            margin-top: 8px;
+            color: #2563eb;
+        }
+
         .welcome {
             text-align: center;
             color: #777;
@@ -727,6 +741,9 @@
     🌐 Web Search
 </button>
 
+<button type="button" id="chooseImageGenerationButton">
+    🎨 Generate Image
+</button>
     </div>
 </div>
 
@@ -784,6 +801,7 @@ let token = sessionStorage.getItem("access_token");
 let isRegisterMode = false;
 let conversationId = null;
 let webSearchMode = false;
+let imageGenerationMode = false;
 
 const authScreen = document.getElementById("authScreen");
 const appScreen = document.getElementById("appScreen");
@@ -1161,7 +1179,7 @@ function newChat() {
 /* DISPLAY MESSAGE */
 
 
-function addMessage(content, role, category = "", sources = []) {
+function addMessage(content, role, category = "", sources = [], imageUrl = null) {
 
     const div = document.createElement("div");
 
@@ -1183,6 +1201,21 @@ function addMessage(content, role, category = "", sources = []) {
     text.textContent = content;
 
     div.appendChild(text);
+
+    if (imageUrl) {
+        const image = document.createElement("img");
+        image.className = "generated-image";
+        image.src = imageUrl;
+        image.alt = content;
+        div.appendChild(image);
+
+        const downloadLink = document.createElement("a");
+        downloadLink.className = "download-image-link";
+        downloadLink.href = imageUrl;
+        downloadLink.download = "";
+        downloadLink.textContent = "Download image";
+        div.appendChild(downloadLink);
+    }
 
     // Display web search sources
     if (sources.length > 0 && role === "assistant") {
@@ -1305,7 +1338,19 @@ chooseWebSearchButton.addEventListener("click", () => {
     attachmentMenu.hidden = true;
 
     webSearchMode = true;
+    imageGenerationMode = false;
     messageInput.placeholder = "Enter your web search question...";
+    messageInput.focus();
+});
+
+const chooseImageGenerationButton = document.getElementById("chooseImageGenerationButton");
+
+chooseImageGenerationButton.addEventListener("click", () => {
+    attachmentMenu.hidden = true;
+
+    webSearchMode = false;
+    imageGenerationMode = true;
+    messageInput.placeholder = "Describe the image you want to generate...";
     messageInput.focus();
 });
 
@@ -1513,6 +1558,7 @@ async function sendMessage() {
     }
 
     const isWebSearch = webSearchMode;
+    const isImageGeneration = imageGenerationMode;
 
     if (!isWebSearch && !conversationId) {
         newChat();
@@ -1530,33 +1576,43 @@ async function sendMessage() {
 
     statusText.textContent = isWebSearch
         ? "Searching the web..."
-        : "AI is thinking...";
+        : isImageGeneration
+            ? "Generating your image..."
+            : "AI is thinking...";
 
     sendButton.disabled = true;
 
     try {
 
         // Select endpoint based on current mode
-        const endpoint = isWebSearch
-            ? "/web-search"
-            : "/chat";
+        const endpoint = isImageGeneration
+            ? "/generate-image"
+            : isWebSearch
+                ? "/web-search"
+                : "/chat";
 
-        const requestBody = {
-    message: message,
-    conversation_id: conversationId
-};
+        const requestBody = isImageGeneration
+            ? {
+                prompt: message,
+                conversation_id: conversationId
+            }
+            : {
+                message: message,
+                conversation_id: conversationId
+            };
 
         const data = await apiRequest(endpoint, {
             method: "POST",
             body: JSON.stringify(requestBody)
         });
 
-        // Display AI response and web sources
+        // Display the response, web sources, or generated image
         addMessage(
             data.response,
             "assistant",
             data.category || "",
-            data.sources || []
+            data.sources || [],
+            data.image_url || null
         );
 
         // Update conversation for both normal chat and web search
@@ -1578,9 +1634,10 @@ await loadConversations();
 
     } finally {
 
-        // Reset web search mode after the request
-        if (isWebSearch) {
+        // Reset the selected attachment action after the request
+        if (isWebSearch || isImageGeneration) {
             webSearchMode = false;
+            imageGenerationMode = false;
             messageInput.placeholder = "Type your message...";
         }
 
@@ -1663,7 +1720,9 @@ async function openConversation(id) {
             addMessage(
                 message.content,
                 message.role,
-                message.category
+                message.category,
+                [],
+                message.image_url || null
             );
         });
 
